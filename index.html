@@ -1,0 +1,429 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8" />
+<title>PhysiCore 3D v0.1 — com modelos</title>
+<style>
+  body { margin:0; overflow:hidden; font-family:system-ui; background:#0f0f1a; color:#fff; }
+  #hud { position:fixed; top:8px; left:8px; background:rgba(0,0,0,.6); padding:8px; border-radius:6px; font-size:12px; z-index:10; }
+  #hud button { margin:2px; font-size:12px; }
+  #chat { position:fixed; bottom:8px; left:8px; width:260px; z-index:10; }
+  #log { position:fixed; bottom:40px; left:8px; width:260px; height:100px; overflow-y:auto; font-size:11px; background:rgba(0,0,0,.4); padding:4px; border-radius:4px; z-index:10; }
+  #status { position:fixed; top:8px; right:8px; background:rgba(0,0,0,.6); padding:6px 10px; border-radius:6px; font-size:12px; z-index:10; }
+</style>
+</head>
+<body>
+<div id="hud">
+  <div>
+    <button onclick="spawn('box')">Caixa</button>
+    <button onclick="spawn('ball')">Bola</button>
+    <button onclick="spawn('crate')">Caixote</button>
+    <button onclick="spawn('barrel')">Barril</button>
+  </div>
+  <div>
+    <button onclick="setRole('visitante')">Visitante</button>
+    <button onclick="setRole('cientista')">Cientista</button>
+    <button onclick="setRole('sabotador')">Sabotador</button>
+  </div>
+</div>
+<div id="status">conectando…</div>
+<div id="log"></div>
+<input id="chat" placeholder="Enter para falar…" />
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { SkeletonUtils } from 'three/addons/utils/SkeletonUtils.js';
+
+// ============================================================
+// 1. CENA (mesmo orçamento gráfico de antes)
+// ============================================================
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'low-power' });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = false;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x101018);
+scene.fog = new THREE.Fog(0x101018, 20, 60);
+
+const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.1, 100);
+camera.position.set(0, 8, 14);
+camera.lookAt(0, 0, 0);
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x334455, 1.0));
+const sun = new THREE.DirectionalLight(0xffffff, 1.2);
+sun.position.set(10, 20, 5);
+scene.add(sun);
+
+const floor = new THREE.Mesh(
+  new THREE.PlaneGeometry(100, 100),
+  new THREE.MeshLambertMaterial({ color: 0x2a2a3a })
+);
+floor.rotation.x = -Math.PI / 2;
+scene.add(floor);
+
+const grid = new THREE.GridHelper(100, 50, 0x333344, 0x222233);
+scene.add(grid);
+
+// ============================================================
+// 2. GEOMETRIAS/MATERIAIS PARA CORPOS (inalterado)
+// ============================================================
+const GEO = {
+  box: new THREE.BoxGeometry(1, 1, 1),
+  sphere: new THREE.SphereGeometry(0.5, 8, 6),
+};
+const MAT = {
+  box:    new THREE.MeshLambertMaterial({ color: 0x60a5fa }),
+  ball:   new THREE.MeshLambertMaterial({ color: 0xf472b6 }),
+  crate:  new THREE.MeshLambertMaterial({ color: 0xa3a3a3 }),
+  barrel: new THREE.MeshLambertMaterial({ color: 0xf59e0b }),
+};
+const SHAPE = { box: 'box', ball: 'sphere', crate: 'box', barrel: 'box' };
+const SCALE = { box: 1, ball: 0.8, crate: 1.5, barrel: 1.2 };
+
+// ============================================================
+// 3. CARREGADOR DE MODELOS DE PERSONAGEM
+// ============================================================
+// Cache: role -> { scene, animations }  |  '__default__' -> mesmo formato
+const modelCache = new Map();
+const loader = new GLTFLoader();
+
+function loadModel(url) {
+  return new Promise((resolve) => {
+    loader.load(
+      url,
+      (gltf) => resolve({ scene: gltf.scene, animations: gltf.animations }),
+      undefined,
+      () => resolve(null) // falhou: retorna null, fallback entra em ação
+    );
+  });
+}
+
+// Tenta carregar por papel; se falhar, usa player.glb; se falhar, null
+async function getModelForRole(role) {
+  if (modelCache.has(role)) return modelCache.get(role);
+
+  // 1) modelo específico do papel
+  let m = await loadModel(`/assets/models/${role}.glb`);
+  // 2) modelo padrão
+  if (!m) m = await loadModel('/assets/models/player.glb');
+  // 3) nada
+  modelCache.set(role, m);
+  return m;
+}
+
+// ============================================================
+// 4. ESTADO LOCAL
+// ============================================================
+let ws, myId = null;
+let state = { players: [], bodies: [] };
+const bodyMeshes = new Map();    // "b:1" -> Mesh
+const playerAvatars = new Map(); // "p:2" -> { root, mixer, actions, current, modelReady, fallbackMesh }
+const input = { ax: 0, az: 0 };
+const tmp = new THREE.Vector3();
+
+// ============================================================
+// 5. CONEXÃO (inalterado)
+// ============================================================
+function connect() {
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(`${proto}://${location.host}`);
+  ws.onopen = () => {
+    const name = prompt('Seu nome:', 'player') || 'anon';
+    ws.send(JSON.stringify({ type: 'join', name, role: 'visitante' }));
+    document.getElementById('status').textContent = 'conectado';
+  };
+  ws.onmessage = (e) => {
+    const m = JSON.parse(e.data);
+    if (m.type === 'welcome') myId = m.id;
+    else if (m.type === 'state') state = m;
+    else if (m.type === 'chat') {
+      const log = document.getElementById('log');
+      log.innerHTML += `<div>[${m.role}] ${m.from}: ${m.text}</div>`;
+      log.scrollTop = log.scrollHeight;
+    }
+  };
+  ws.onclose = () => { document.getElementById('status').textContent = 'desconectado'; };
+}
+connect();
+
+// ============================================================
+// 6. INPUT (inalterado)
+// ============================================================
+const keys = new Set();
+addEventListener('keydown', (e) => {
+  if (document.activeElement.tagName === 'INPUT') return;
+  keys.add(e.code);
+});
+addEventListener('keyup', (e) => keys.delete(e.code));
+
+function readInput() {
+  let ax = 0, az = 0;
+  if (keys.has('KeyW') || keys.has('ArrowUp'))    az -= 1;
+  if (keys.has('KeyS') || keys.has('ArrowDown'))  az += 1;
+  if (keys.has('KeyA') || keys.has('ArrowLeft'))  ax -= 1;
+  if (keys.has('KeyD') || keys.has('ArrowRight')) ax += 1;
+  const len = Math.hypot(ax, az) || 1;
+  input.ax = ax / len;
+  input.az = az / len;
+}
+setInterval(() => {
+  readInput();
+  if (ws?.readyState === 1) ws.send(JSON.stringify({ type: 'input', ...input }));
+}, 50);
+
+document.getElementById('chat').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && e.target.value.trim()) {
+    ws.send(JSON.stringify({ type: 'chat', text: e.target.value.trim() }));
+    e.target.value = '';
+  }
+});
+
+window.spawn = (kind) => {
+  const x = (Math.random() - 0.5) * 15;
+  const z = (Math.random() - 0.5) * 15;
+  ws.send(JSON.stringify({ type: 'spawn', kind, x, y: 12, z }));
+};
+window.setRole = (role) => ws.send(JSON.stringify({ type: 'role', role }));
+
+// ============================================================
+// 7. HELPERS DE MODELO
+// ============================================================
+// Normaliza a altura do modelo para ~1.8 unidades
+function normalizeHeight(obj, targetH = 1.8) {
+  const box = new THREE.Box3().setFromObject(obj);
+  const size = new THREE.Vector3();
+  box.getSize(size);
+  if (size.y === 0) return;
+  const s = targetH / size.y;
+  obj.scale.multiplyScalar(s);
+
+  // reposiciona para o "pé" ficar em y=0
+  const box2 = new THREE.Box3().setFromObject(obj);
+  obj.position.y -= box2.min.y;
+}
+
+// Procura clipes por substring (case-insensitive)
+function pickClips(animations) {
+  const out = { idle: null, walk: null, run: null };
+  for (const clip of animations) {
+    const n = clip.name.toLowerCase();
+    if (!out.idle && n.includes('idle')) out.idle = clip;
+    if (!out.walk && n.includes('walk')) out.walk = clip;
+    if (!out.run  && n.includes('run'))  out.run  = clip;
+  }
+  // fallbacks
+  if (!out.idle && animations[0]) out.idle = animations[0];
+  if (!out.walk) out.walk = out.idle;
+  if (!out.run)  out.run  = out.walk;
+  return out;
+}
+
+// ============================================================
+// 8. CRIAR / DESTRUIR AVATAR DE JOGADOR
+// ============================================================
+function createFallbackAvatar(isMe) {
+  // cubo simples (o que já existia)
+  const mat = new THREE.MeshLambertMaterial({ color: isMe ? 0xffffff : 0x4ade80 });
+  const mesh = new THREE.Mesh(GEO.box, mat);
+  mesh.scale.set(0.6, 1.2, 0.6);
+  const root = new THREE.Group();
+  root.add(mesh);
+  return root;
+}
+
+async function buildAvatarFor(player) {
+  const isMe = player.id === myId;
+  const key = 'p:' + player.id;
+
+  // fallback imediato (aparece na hora)
+  const fallbackRoot = createFallbackAvatar(isMe);
+  scene.add(fallbackRoot);
+
+  const entry = {
+    root: fallbackRoot,
+    mixer: null,
+    actions: {},
+    current: null,
+    modelReady: false,
+    fallback: fallbackRoot,
+  };
+  playerAvatars.set(key, entry);
+
+  // carrega o modelo assíncrono
+  const model = await getModelForRole(player.role);
+  if (!model) return; // sem modelo: fica o fallback
+
+  const cloned = SkeletonUtils.clone(model.scene);
+  normalizeHeight(cloned, 1.8);
+
+  // se eu sou o jogador, tinge levemente para me destacar
+  if (isMe) {
+    cloned.traverse((o) => {
+      if (o.isMesh && o.material) {
+        o.material = o.material.clone();
+        o.material.emissive = new THREE.Color(0x222200);
+      }
+    });
+  }
+
+  // substitui o fallback
+  scene.remove(fallbackRoot);
+  scene.add(cloned);
+  entry.root = cloned;
+  entry.fallback = null;
+  entry.modelReady = true;
+
+  // animações
+  if (model.animations?.length) {
+    entry.mixer = new THREE.AnimationMixer(cloned);
+    const clips = pickClips(model.animations);
+    for (const [name, clip] of Object.entries(clips)) {
+      if (clip) entry.actions[name] = entry.mixer.clipAction(clip);
+    }
+    if (entry.actions.idle) {
+      entry.actions.idle.play();
+      entry.current = 'idle';
+    }
+  }
+}
+
+function destroyAvatar(key) {
+  const entry = playerAvatars.get(key);
+  if (!entry) return;
+  scene.remove(entry.root);
+  if (entry.mixer) entry.mixer.stopAllAction();
+  playerAvatars.delete(key);
+}
+
+// Troca de animação suave
+function playAction(entry, name) {
+  if (!entry.mixer || !entry.actions[name] || entry.current === name) return;
+  const prev = entry.actions[entry.current];
+  const next = entry.actions[name];
+  next.reset().play();
+  if (prev) prev.crossFadeTo(next, 0.2, false);
+  entry.current = name;
+}
+
+// ============================================================
+// 9. SINCRONIZAÇÃO
+// ============================================================
+function syncAll(dt) {
+  const aliveBodies = new Set();
+  const alivePlayers = new Set();
+
+  // ---- corpos (inalterado) ----
+  for (const b of state.bodies) {
+    const key = 'b:' + b.id;
+    aliveBodies.add(key);
+    let mesh = bodyMeshes.get(key);
+    if (!mesh) {
+      const shape = SHAPE[b.kind] || 'box';
+      const s = SCALE[b.kind] || 1;
+      mesh = new THREE.Mesh(GEO[shape], MAT[b.kind] || MAT.box);
+      mesh.scale.setScalar(s);
+      scene.add(mesh);
+      bodyMeshes.set(key, mesh);
+    }
+    tmp.set(b.x, b.y, b.z);
+    mesh.position.lerp(tmp, 0.35);
+  }
+  for (const [key, mesh] of bodyMeshes) {
+    if (!aliveBodies.has(key)) { scene.remove(mesh); bodyMeshes.delete(key); }
+  }
+
+  // ---- jogadores ----
+  for (const p of state.players) {
+    const key = 'p:' + p.id;
+    alivePlayers.add(key);
+
+    if (!playerAvatars.has(key)) {
+      // cria (assíncrono; o fallback já aparece imediatamente)
+      buildAvatarFor(p);
+    }
+
+    const entry = playerAvatars.get(key);
+    if (!entry) continue;
+
+    // posição (o root é o modelo ou o fallback)
+    tmp.set(p.x, p.y, p.z);
+    entry.root.position.lerp(tmp, 0.35);
+
+    // rotação: olha na direção do movimento (se houver)
+    const prev = entry._lastPos;
+    if (prev) {
+      const dx = p.x - prev.x, dz = p.z - prev.z;
+      const speed2 = dx * dx + dz * dz;
+      if (speed2 > 0.0004) {
+        const angle = Math.atan2(dx, dz);
+        entry.root.rotation.y = angle;
+        // escolhe animação por velocidade (limiar empírico)
+        const speed = Math.sqrt(speed2) * 20; // *tickRate aprox
+        if (entry.modelReady) {
+          if (speed > 5)      playAction(entry, 'run');
+          else if (speed > 0.5) playAction(entry, 'walk');
+          else                playAction(entry, 'idle');
+        }
+      } else if (entry.modelReady) {
+        playAction(entry, 'idle');
+      }
+    }
+    entry._lastPos = { x: p.x, z: p.z };
+
+    // atualiza mixer
+    if (entry.mixer) entry.mixer.update(dt);
+  }
+
+  // remove avatares órfãos
+  for (const key of [...playerAvatars.keys()]) {
+    if (!alivePlayers.has(key)) destroyAvatar(key);
+  }
+}
+
+// ============================================================
+// 10. CÂMERA
+// ============================================================
+function followCamera() {
+  if (!myId) return;
+  const me = state.players.find(p => p.id === myId);
+  if (!me) return;
+  tmp.set(me.x, me.y + 6, me.z + 10);
+  camera.position.lerp(tmp, 0.08);
+  camera.lookAt(me.x, me.y + 1, me.z);
+}
+
+// ============================================================
+// 11. LOOP
+// ============================================================
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min((now - last) / 1000, 0.1);
+  last = now;
+
+  syncAll(dt);
+  followCamera();
+  renderer.render(scene, camera);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+addEventListener('resize', () => {
+  renderer.setSize(innerWidth, innerHeight);
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+});
+</script>
+</body>
+</html>
