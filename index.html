@@ -135,10 +135,12 @@ const tmp = new THREE.Vector3();
 
 // ============================================================
 // 5. CONEXÃO (inalterado)
-// ============================================================
+// ============================================================// Substitui a lógica original de connect()
+const WS_URL = 'wss://seu-endereco-ngrok.ngrok-free.app';
+
 function connect() {
-  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  ws = new WebSocket(`${proto}://${location.host}`);
+  ws = new WebSocket(WS_URL); // Não use mais location.hosts
+  // o resto permanece igual
   ws.onopen = () => {
     const name = prompt('Seu nome:', 'player') || 'anon';
     ws.send(JSON.stringify({ type: 'join', name, role: 'visitante' }));
